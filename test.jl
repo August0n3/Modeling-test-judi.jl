@@ -72,6 +72,14 @@ zrec_cell = [collect(zrec) for _ = 1:nsrc]
 src_geom = Geometry(xsrc_cell, ysrc_cell, zsrc_cell; dt=sampling_rate, t=record_time)
 rec_geom = Geometry(xrec_cell, yrec_cell, zrec_cell; dt=sampling_rate, t=record_time)
 
+
+figure();
+imshow(vp', cmap="jet", extent=[0, (shape[1]-1)*spacing[1], (shape[2]-1)*spacing[2], 0])
+scatter(xsrc, zsrc, label=:sources)
+scatter(xrec, zrec, label="OBN")
+legend()
+
+
 println("Geometria definida com sucesso (Float32).")
 
 # --- SIMULAÇÃO ---
@@ -83,6 +91,7 @@ q = judiVector(src_geom, wavelet)
 Pr = judiProjection(rec_geom)
 Ps = judiProjection(src_geom)
 Ainv = judiModeling(model)
+
 
 println("Iniciando simulação...")
 d_obs = Pr * Ainv * Ps' * q

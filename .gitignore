@@ -13,6 +13,7 @@ yarn-debug.log*
 yarn-error.log*
 out/
 
+
 # Arquivos de ambiente
 .env
 .env.local
