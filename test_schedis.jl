@@ -234,7 +234,11 @@ function main()
         @printf("Tempo total de execução: %.2f s\n", max_elapsed)
         println("--------------------------------------------------")
     end
+    
+    MPI.Barrier(comm)
 
+    ScheDIS_Finalize(sched_ptr)
+    
     MPI.Finalize()
 end
 

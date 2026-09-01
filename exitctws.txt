@@ -1,0 +1,31 @@
+[Worker 2] Scheduler numérico: 4
+[Worker 1] Scheduler numérico: 4
+[Worker 3] Scheduler numérico: 4
+--------------------------------------------------
+Iniciando Simulação de Modeling com ScheDIS e MPI
+Scheduler: CTWS | Workers: 4
+--------------------------------------------------
+Definindo modelos e geometria...
+Tempo ajustado: 448.0 ms (224 amostras)
+[Worker 0] Scheduler numérico: 4
+STOLEN: id=0 vid=1 nts=1 ltp=(30.. 30)
+NOT STOLEN: id=0 vid=2
+STOLEN: id=0 vid=3 nts=1 ltp=(62.. 62)
+NOT STOLEN: id=0 vid=1
+NOT STOLEN: id=0 vid=3
+Salvando SEGY...
+Dados salvos em 'dados_simulados_schedis.segy'
+--------------------------------------------------
+Tempo total de execução: 45.42 s
+--------------------------------------------------
+----- Steal stats 3 -----
+Steal attempts=0	Successes=0	Success rate=0%	Total tasks stolen=0
+
+----- Steal stats 2 -----
+Steal attempts=0	Successes=0	Success rate=0%	Total tasks stolen=0
+
+----- Steal stats 1 -----
+Steal attempts=0	Successes=0	Success rate=0%	Total tasks stolen=0
+
+----- Steal stats 0 -----
+Steal attempts=5	Successes=2	Success rate=40% Total tasks stolen=2
