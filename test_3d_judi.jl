@@ -1,34 +1,118 @@
+
+
 ENV["DEVITO_OPT"] = "advanced"
-ENV["DEVITO_AUTOTUNING"] = "off"       
+ENV["DEVITO_AUTOTUNING"] = "off"
 ENV["DEVITO_LANGUAGE"] = "openmp"
-ENV["OMP_NUM_THREADS"] = "32"
-ENV["PYTHONWARNINGS"] = "ignore"    
-ENV["DEVITO_PLATFORM"] = "intel64" 
+ENV["PYTHONWARNINGS"] = "ignore"
+ENV["DEVITO_PLATFORM"] = "intel64"
+ENV["JULIA_CONDAPKG_BACKEND"] = "Null"
+ENV["JULIA_PYTHONCALL_EXE"] = "$CONDA_ENV_DIR/bin/python"
+ENV["JULIA_PYTHONCALL_LIB"] = "$CONDA_ENV_DIR/lib/libpython3.12.so"
+ENV["PATH"] = "$CONDA_ENV_DIR/bin:" * get(ENV, "PATH", "")
 
 using MPI
 using SegyIO
 using JUDI, LinearAlgebra
 using ScheDISWrapper
 using Printf
+using Dates
+
+const WORKER_CFG = Ref{Any}(nothing)
+
+function init_worker_cfg(cfg)
+    JUDI.set_serial()
+    WORKER_CFG[] = cfg
+    logfile = joinpath(cfg.log_dir, "worker_$(cfg.rank)_tasks.log")
+    mkpath(dirname(logfile))
+    open(logfile, "w") do io
+        @printf(io, "=========================================\n")
+        @printf(io, "Scheduler: %s\n", uppercase(cfg.scheduler_name))
+        @printf(io, "Worker (rank): %d\n", cfg.rank)
+        @printf(io, "Hostname: %s\n", gethostname())
+        @printf(io, "Total workers: %d\n", cfg.nw)
+        @printf(io, "=========================================\n")
+        @printf(io, "task_id,setup_time,compute_wall,judi_kernel_time,compute_overhead,total_time\n")
+    end
+    return nothing
+end
+
+function run_single_shot(shot_idx::Int)
+    cfg = WORKER_CFG[]
+    setup_start = time()
+
+    src_geom_i = Geometry(
+        [cfg.xsrc_all[shot_idx]], [cfg.ysrc_all[shot_idx]], [cfg.zsrc_all[shot_idx]];
+        dt=cfg.sampling_rate, t=cfg.record_time
+    )
+    rec_geom_i = Geometry(
+        cfg.xrec_g, cfg.yrec_g, cfg.zrec_g;
+        dt=cfg.sampling_rate, t=cfg.record_time, nsrc=1
+    )
+    q_i = judiVector(src_geom_i, cfg.wavelet)
+    F_i = judiModeling(cfg.model, src_geom_i, rec_geom_i; options=cfg.opt)
+
+    setup_time = time() - setup_start
+
+    tmpfile = tempname()
+    compute_start = time()
+    open(tmpfile, "w") do f
+        redirect_stderr(f) do
+            _ = F_i * q_i
+        end
+    end
+    compute_wall = time() - compute_start
+
+    log_str = read(tmpfile, String)
+    rm(tmpfile, force=true)
+    print(stderr, log_str)
+    flush(stderr)
+
+    m = match(r"forward.*?(\d+\.\d+)\s*s", log_str)
+    judi_kernel_time = m !== nothing ? parse(Float64, m.captures[1]) : 0.0
+    compute_overhead = compute_wall - judi_kernel_time
+    total_time = setup_time + compute_wall
+
+    logfile = joinpath(cfg.log_dir, "worker_$(cfg.rank)_tasks.log")
+    open(logfile, "a") do io
+        @printf(io, "%d,%.6f,%.6f,%.6f,%.6f,%.6f\n",
+                shot_idx, setup_time, compute_wall,
+                judi_kernel_time, compute_overhead, total_time)
+    end
+
+    GC.gc(false)
+    return shot_idx
+end
+
+function pump_iprobe_barrier(comm)
+    req = MPI.Ibarrier(comm)
+    while !MPI.Test(req)
+        MPI.Iprobe(MPI.ANY_SOURCE, MPI.ANY_TAG, comm)
+        sleep(0.001)
+    end
+end
 
 function main()
 
-    MPI.Init()
+    scheduler_name = length(ARGS) >= 1 ? ARGS[1] : "STATIC"
+
+    if uppercase(scheduler_name) == "LW"
+        MPI.Init(threadlevel=:multiple)
+    else
+        MPI.Init()
+    end
+
+    total_start_time = time()
 
     comm = MPI.COMM_WORLD
     my_rank = MPI.Comm_rank(comm)
     comm_sz = MPI.Comm_size(comm)
 
-    scheduler_name = length(ARGS) >= 1 ? ARGS[1] : "STATIC"
 
     if my_rank == 0
         println("--------------------------------------------------")
-        println("Iniciando Simulação de Modeling com ScheDIS e MPI")
+        println("Iniciando Simulação de Modeling com ScheDIS e MPI (Teste Rápido 3D)")
         println("Scheduler: $scheduler_name | Workers: $comm_sz")
         println("--------------------------------------------------")
-    end
-
-    if my_rank == 0
         println("Definindo modelos e geometria...")
     end
 
@@ -40,20 +124,20 @@ function main()
     vp[:, :, 40:end] .= 5f0
 
     model = Model(shape, spacing, origin, (1f0 ./ vp) .^ 2f0)
+    opt = Options(space_order=8)
 
     # Diagonal 3D do modelo (distância máxima fonte -> receptor)
-    model_size_x = (shape[1] - 1) * spacing[1]   
+    model_size_x = (shape[1] - 1) * spacing[1]
     model_size_y = (shape[2] - 1) * spacing[2]
     model_size_z = (shape[3] - 1) * spacing[3]
-    
-    max_dist_m = sqrt(model_size_x^2 + model_size_y^2 + model_size_z^2)  # metros
-    v_min_ms   = minimum(vp) * 1000f0   # km/s -> m/s
-    record_time_raw = (max_dist_m / v_min_ms) * 1000f0 + 200f0   
+
+    max_dist_m = sqrt(model_size_x^2 + model_size_y^2 + model_size_z^2)
+    v_min_ms   = minimum(vp) * 1000f0
+    record_time_raw = (max_dist_m / v_min_ms) * 1000f0 + 200f0
 
     # Garante divisibilidade exata por sampling_rate
     sampling_rate = 2f0
     record_time = ceil(record_time_raw / sampling_rate) * sampling_rate
-    
     nt_samples  = ceil(Int, record_time / sampling_rate)
 
     if my_rank == 0
@@ -62,21 +146,20 @@ function main()
 
     f0      = 0.01f0
     wavelet = ricker_wavelet(record_time, sampling_rate, f0)
-   
 
-    # --- Fontes ---
-    nsrc     = 4 * Int(comm_sz)
+    # --- Fontes (4 fontes por worker para teste rápido) ---
+    shots_per_worker = 4
+    nsrc     = shots_per_worker * Int(comm_sz)
     xsrc_all = convertToCell(range(400f0, stop=800f0, length=nsrc))
     ysrc_all = convertToCell(range(200f0, stop=1000f0, length=nsrc))
     zsrc_all = convertToCell(range(20f0, stop=20f0, length=nsrc))
-    # --- Receptores ---
 
+    # --- Receptores 3D ---
     nxrec = 120
     nyrec = 100
     xrec  = range(50f0, stop=1150f0, length=nxrec)
     yrec  = range(100f0, stop=900f0, length=nyrec)
     zrec  = 50f0
-   
 
     xrec_g, yrec_g, zrec_g = setup_3D_grid(xrec, yrec, zrec)
 
@@ -91,142 +174,112 @@ function main()
     scheduler_type_int = getfield(ScheDISWrapper, const_name)
     println("[Worker $my_rank] Scheduler numérico: $scheduler_type_int")
 
-    if my_rank == 0 && !isdir("out/schedis")
-        mkpath("out/schedis")
-    end
-
     MPI.Barrier(comm)
 
     ntasks = nsrc
     sched_ptr = ScheDIS_Init(Int32(scheduler_type_int), Int32(ntasks),
-                              Int32(comm_sz), Int32(my_rank))
-
-    logfile = "out/schedis/worker_$(my_rank)_tasks.log"
-    io = open(logfile, "a")
+                             Int32(comm_sz), Int32(my_rank))
 
     nome_do_no = gethostname()
-    @printf(io, "=========================================\n")
-    @printf(io, "Scheduler: %s\n",   uppercase(scheduler_name))
-    @printf(io, "Worker (rank): %d\n", my_rank)
-    @printf(io, "Hostname: %s\n",    nome_do_no)
-    @printf(io, "Total workers: %d\n", comm_sz)
-    @printf(io, "=========================================\n")
-    @printf(io, "task_id,setup_time,compute_wall,judi_kernel_time,compute_overhead,total_time\n")
 
-    local_results = Vector{Any}()
+    exec = ""
+    if my_rank == 0
+        exec = "$(Dates.format(now(), "yyyymmdd_HHMMSS"))_$(scheduler_name)_$(rand(UInt32))"
+    end
+    exec = MPI.bcast(exec, 0, comm)
+
+    log_dir = "out/test_3d_judi_$(exec)/$(scheduler_name)"
+    cfg = (
+        rank = Int(my_rank),
+        nw = Int(comm_sz),
+        scheduler_name = scheduler_name,
+        log_dir = log_dir,
+        model = model,
+        opt = opt,
+        wavelet = wavelet,
+        xsrc_all = xsrc_all,
+        ysrc_all = ysrc_all,
+        zsrc_all = zsrc_all,
+        xrec_g = xrec_g,
+        yrec_g = yrec_g,
+        zrec_g = zrec_g,
+        sampling_rate = sampling_rate,
+        record_time = record_time
+    )
+    init_worker_cfg(cfg)
+
     overhead_time_schedis = 0.0
     tasks_done = 0
+    last_get_dt = 0.0
     start_time = time()
 
-    while true
+    @printf(stderr, "[%d | %s] iniciando loop (thread_level=%s)\n",
+            my_rank, nome_do_no, string(MPI.Query_thread()))
+    flush(stderr)
 
-        # 1. Solicita tarefa ao scheduler
-        t1= time()
+    while true
+        t_loop = time() - start_time
+        @printf(stderr, "[%d | t=%.2fs] chamando get_task (tasks_done=%d)\n",
+                my_rank, t_loop, tasks_done)
+        flush(stderr)
+
+        t0 = time()
+        while time() - t0 < 0.08
+            MPI.Iprobe(MPI.ANY_SOURCE, MPI.ANY_TAG, comm)
+        end
+        t1 = time()
         task_idx = ScheDIS_Get_task(sched_ptr)
-        overhead_time_schedis += time() - t1
+        t2 = time()
+
+        dt_iprobe = t1 - t0
+        dt_get = t2 - t1
+        last_get_dt = dt_get
+        overhead_time_schedis += (t2 - t0)
+
+        @printf(stderr, "[%d | t=%.2fs] get_task -> %d (dt_get=%.4fs, dt_iprobe=%.4fs, tasks_done=%d)\n",
+                my_rank, t2 - start_time, task_idx, dt_get, dt_iprobe, tasks_done)
+        flush(stderr)
 
         if task_idx < 0
             break
         end
 
-        shot_idx = task_idx + 1
-
-        # 2. Setup da geometria do shot
-        setup_start = time()
-
-        src_geom_i = Geometry(
-            [xsrc_all[shot_idx]], [ysrc_all[shot_idx]], [zsrc_all[shot_idx]];
-            dt=sampling_rate, t=record_time
-        )
-        rec_geom_i = Geometry(
-            xrec_g, yrec_g, zrec_g;  
-            dt=sampling_rate, t=record_time, nsrc=1
-        )   
-        q_i = judiVector(src_geom_i, wavelet)
-
-        # Operador com geometria embutida — evita recomposição por shot
-        F_i = judiModeling(model, src_geom_i, rec_geom_i)
-
-        setup_time = time() - setup_start
-
-        # 3. Compute — captura stderr do JUDI para medir tempo interno
-        d_obs_i = nothing
-        tmpfile  = tempname()
-
-        compute_start = time()
-
-        open(tmpfile, "w") do f
-            redirect_stderr(f) do
-                d_obs_i = F_i * q_i
-            end
-        end
-
-        compute_wall = time() - compute_start
-
-        # 4. Extrai tempo interno do JUDI do log capturado
-        log_str = read(tmpfile, String)
-        rm(tmpfile, force=true)
-        print(stderr, log_str)   # reimprime no terminal
-
-        m = match(r"forward.*?(\d+\.\d+)\s*s", log_str)
-        judi_kernel_time = m !== nothing ? parse(Float64, m.captures[1]) : 0.0
-
-        compute_overhead = compute_wall - judi_kernel_time
-        total_time       = setup_time + compute_wall
-
-        push!(local_results, (shot_idx, d_obs_i, q_i))
+        shot_idx = Int(task_idx) + 1
+        run_single_shot(shot_idx)
         tasks_done += 1
 
-        println("[Worker $my_rank][nó $nome_do_no] Task $shot_idx | " *
-                "total=$(round(total_time,      digits=4)) s | " *
-                "wall=$(round(compute_wall,     digits=4)) s | " *
-                "judi=$(round(judi_kernel_time, digits=4)) s | " *
-                "overhead=$(round(compute_overhead, digits=4)) s")
-
-        @printf(io, "%d,%.6f,%.6f,%.6f,%.6f,%.6f\n",
-                shot_idx,
-                setup_time,
-                compute_wall,
-                judi_kernel_time,
-                overhead_time_schedis,
-                total_time)
+      #  t_ref = time()
+      #  while time() - t_ref < 0.08
+      #      MPI.Iprobe(MPI.ANY_SOURCE, MPI.ANY_TAG, comm)
+      #  end
+      if tasks_done == shots_per_worker
+        ScheDIS_Refresh(sched_ptr)
+      end
     end
 
-    close(io)
+    @printf(stderr, "[%d | t=%.2fs] saiu do loop, tasks_done=%d, overhead_sched=%.4fs, last_get_task=%.4fs\n",
+            my_rank, time() - start_time, tasks_done, overhead_time_schedis, last_get_dt)
+    flush(stderr)
 
-    # ------------------------------------------------------------------ #
-    # Consolidação no rank 0
-    # ------------------------------------------------------------------ #
-    MPI.Barrier(comm)
-    task_counts = MPI.gather(tasks_done, comm; root=0)
+    @printf(stderr, "[%d | t=%.2fs] entrando em MPI.Barrier\n", my_rank, time() - start_time)
+    flush(stderr)
+    pump_iprobe_barrier(comm)
+    @printf(stderr, "[%d | t=%.2fs] passou da MPI.Barrier\n", my_rank, time() - start_time)
+    flush(stderr)
+
+    # --- Tempo total de execução ---
+    local_elapsed = time() - total_start_time
+    max_elapsed = MPI.Reduce(local_elapsed, MPI.MAX, 0, comm)
 
     if my_rank == 0
-        all_data = copy(local_results)
-        for src_rank in 1:comm_sz-1
-            for _ in 1:task_counts[src_rank+1]
-                task_res = MPI.recv(comm; source=src_rank, tag=0)
-                push!(all_data, task_res)
-            end
-        end
-        flat_data = sort!(all_data, by = x -> x[1])
-
-        d_obs_list_sorted = [x[2] for x in flat_data]
-        q_list_sorted     = [x[3] for x in flat_data]
-
-        d_obs_final = vcat(d_obs_list_sorted...)
-        q_final     = vcat(q_list_sorted...)
-
-        println("Salvando SEGY...")
-        block = JUDI.judiVector_to_SeisBlock(d_obs_final, q_final)
-        segy_write("dados_simulados_schedis.segy", block)
-        println("Dados salvos em 'dados_simulados_schedis.segy'")
-    else
-        for result in local_results
-            MPI.isend(result, 0, 0, comm) |> MPI.wait
-        end
+        println("--------------------------------------------------")
+        @printf("Tempo total de execução: %.2f s\n", max_elapsed)
+        @printf("Execução identificador: %s\n", exec)
+        println("--------------------------------------------------")
     end
-            
 
+    pump_iprobe_barrier(comm)
+    ScheDIS_Finalize(sched_ptr)
     MPI.Finalize()
 end
 

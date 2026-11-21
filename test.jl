@@ -1,165 +1,137 @@
+const CONDA_ENV_DIR = "/home/jacneto/tcc/Modeling-test-judi.jl/.CondaPkg/.pixi/envs/default"
+
+ENV["DEVITO_OPT"] = "advanced"
+ENV["DEVITO_AUTOTUNING"] = "off"
+ENV["DEVITO_LANGUAGE"] = "openmp"
+ENV["PYTHONWARNINGS"] = "ignore"
+ENV["DEVITO_PLATFORM"] = "intel64"
+ENV["JULIA_CONDAPKG_BACKEND"] = "Null"
+ENV["JULIA_PYTHONCALL_EXE"] = "$CONDA_ENV_DIR/bin/python"
+ENV["JULIA_PYTHONCALL_LIB"] = "$CONDA_ENV_DIR/lib/libpython3.12.so"
+ENV["PATH"] = "$CONDA_ENV_DIR/bin:" * get(ENV, "PATH", "")
+
 using SegyIO
-using JUDI, PythonPlot, LinearAlgebra
+using JUDI, LinearAlgebra
+using Printf
+using Dates
 
-println("Bibliotecas importadas...")
+function main()
+    nsrc = length(ARGS) >= 1 ? parse(Int, ARGS[1]) : 64
+    nsrc >= 1 || error("nsrc deve ser >= 1")
 
-# --- ADICIONAR VARIAVEIS PARA CONTROLE --- 
+    total_start_time = time()
+    JUDI.set_serial()
 
-x = 804
-z = 804
-shape = (x, z)      
-spacing = (10f0, 10f0)  # Note o 'f0' -> Float32
-origin = (0f0, 0f0)     # Note o 'f0' -> Float32
+    println("--------------------------------------------------")
+    println("Iniciando Simulação de Modeling Serial (Batch)")
+    println("Scheduler: SERIAL_BATCH | Workers: 1 | Fontes: $nsrc")
+    println("--------------------------------------------------")
+    println("Definindo modelos e geometria...")
 
-println("Grade definida.")
+    shape   = (201, 201, 201)
+    spacing = (10f0, 10f0, 10f0)
+    origin  = (0f0, 0f0, 0f0)
 
-# Matriz de velocidade (Float32)
-vp = 1.5f0 .* ones(Float32, shape)
-vp[:, Int(z/3):end] .= 2.0f0
-vp[:, Int(z*(2/3)):end] .= 2.5f0
+    vp = ones(Float32, shape) .* 1.4f0
+    vp[:, :, 40:end] .= 5f0
 
-model = Model(shape, spacing, origin, 1f0./vp.^2f0)
+    model = Model(shape, spacing, origin, (1f0 ./ vp) .^ 2f0)
+    opt = Options(space_order=8)
 
-# --- CÁLCULO AUTOMÁTICO DO TEMPO ---
+    # Diagonal 3D do modelo (distância máxima fonte -> receptor)
+    model_size_x = (shape[1] - 1) * spacing[1]
+    model_size_y = (shape[2] - 1) * spacing[2]
+    model_size_z = (shape[3] - 1) * spacing[3]
 
-sampling_rate = 4f0; # ms
+    max_dist_m = sqrt(model_size_x^2 + model_size_y^2 + model_size_z^2)
+    v_min_ms   = minimum(vp) * 1000f0
+    record_time_raw = (max_dist_m / v_min_ms) * 1000f0 + 200f0
 
-# Dimensões (agora garantidamente Float32)
-total_x = (shape[1] - 1) * spacing[1]
-total_z = (shape[2] - 1) * spacing[2]
+    # Garante divisibilidade exata por sampling_rate
+    sampling_rate = 2f0
+    record_time = ceil(record_time_raw / sampling_rate) * sampling_rate
+    nt_samples  = ceil(Int, record_time / sampling_rate)
 
-# Velocidade mínima (km/s -> m/s)
-v_min_ms = minimum(vp) * 1000f0 
+    println("Tempo ajustado: $record_time ms ($nt_samples amostras)")
 
-# Fórmula do tempo
-max_dist = sqrt(total_x^2 + total_z^2)
-record_time_s = (max_dist / v_min_ms) + 0.2f0
+    f0      = 0.01f0
+    wavelet = ricker_wavelet(record_time, sampling_rate, f0)
 
-# Ajuste JUDI
-record_time_raw_ms = record_time_s * 1000f0
-nt = ceil(Int, record_time_raw_ms / sampling_rate)
-record_time = Float32(nt * sampling_rate)
+    # --- Fontes ---
+    xsrc_vec = nsrc == 1 ? [0f0] : range(0f0, (shape[1]-1)*spacing[1], length=nsrc)
+    ysrc_vec = nsrc == 1 ? [0f0] : range(0f0, (shape[2]-1)*spacing[2], length=nsrc)
+    zsrc_vec = range(20f0, stop=20f0, length=nsrc)
+    xsrc_all = convertToCell(xsrc_vec)
+    ysrc_all = convertToCell(ysrc_vec)
+    zsrc_all = convertToCell(zsrc_vec)
 
-println("--- Configuração de Tempo ---")
-println("Distância: $(max_dist) m")
-println("Tempo: $(record_time) ms")
-println("---------------------------")
+    # --- Receptores 3D ---
+    nxrec = shape[1]
+    nyrec = shape[2]
+    xrec  = range(2f0*spacing[1], (shape[1]-3)*spacing[1], length=nxrec)
+    yrec  = range(2f0*spacing[2], (shape[2]-3)*spacing[2], length=nyrec)
+    zrec  = spacing[3]
 
-# --- CONFIGURAÇÃO DA GEOMETRIA (CORREÇÃO DE TIPOS) ---
+    xrec_g, yrec_g, zrec_g = setup_3D_grid(xrec, yrec, zrec)
 
-nsrc = 11
-# Garante que o range e os vetores sejam Float32 explicitamente
-xsrc = Float32.(range(0f0, (shape[1] -1)*spacing[1], length=nsrc))
-ysrc = zeros(Float32, nsrc) # Zeros explícitos Float32
-zsrc = 12.5f0 .* ones(Float32, nsrc)
+    exec_id = "$(Dates.format(now(), "yyyymmdd_HHMMSS"))_SERIAL_BATCH_$(rand(UInt32))"
+    log_dir = "out/serial_batch_$(exec_id)/SERIAL_BATCH"
+    mkpath(log_dir)
 
-# Converte para Células (o JUDI exige isso)
-xsrc_cell = convertToCell(collect(xsrc))
-ysrc_cell = convertToCell(collect(ysrc))
-zsrc_cell = convertToCell(collect(zsrc))
+    logfile = joinpath(log_dir, "worker_0_tasks.log")
+    open(logfile, "w") do io
+        @printf(io, "=========================================\n")
+        @printf(io, "Scheduler: SERIAL_BATCH\n")
+        @printf(io, "Worker (rank): 0\n")
+        @printf(io, "Hostname: %s\n", gethostname())
+        @printf(io, "Total workers: 1\n")
+        @printf(io, "Total shots (batch): %d\n", nsrc)
+        @printf(io, "=========================================\n")
+        @printf(io, "task_id,setup_time,compute_wall,judi_kernel_time,compute_overhead,total_time\n")
+    end
 
-nrec = 101
-xrec = Float32.(range(0f0, (shape[1] -1)*spacing[1], length=nrec))
-yrec = zeros(Float32, nrec)
-zrec = (66f0*spacing[1]) .* ones(Float32, nrec) # Note o 66f0
+    println("Iniciando simulação serial em batch ($nsrc fontes)...")
+    flush(stdout)
 
-# Converte receptores para células (repetido para cada fonte)
-xrec_cell = [collect(xrec) for _ = 1:nsrc]
-yrec_cell = [collect(yrec) for _ = 1:nsrc]
-zrec_cell = [collect(zrec) for _ = 1:nsrc]
+    setup_start = time()
+    src_geom = Geometry(xsrc_all, ysrc_all, zsrc_all; dt=sampling_rate, t=record_time)
+    rec_geom = Geometry(xrec_g, yrec_g, zrec_g; dt=sampling_rate, t=record_time, nsrc=nsrc)
+    q = judiVector(src_geom, wavelet)
+    F = judiModeling(model, src_geom, rec_geom; options=opt)
+    setup_time = time() - setup_start
 
-# Criação da Geometria (Agora tudo é Float32)
-src_geom = Geometry(xsrc_cell, ysrc_cell, zsrc_cell; dt=sampling_rate, t=record_time)
-rec_geom = Geometry(xrec_cell, yrec_cell, zrec_cell; dt=sampling_rate, t=record_time)
+    tmpfile = tempname()
+    compute_start = time()
+    open(tmpfile, "w") do f
+        redirect_stderr(f) do
+            _ = F * q
+        end
+    end
+    compute_wall = time() - compute_start
 
+    log_str = read(tmpfile, String)
+    rm(tmpfile, force=true)
+    print(stderr, log_str)
+    flush(stderr)
 
-figure();
-imshow(vp', cmap="jet", extent=[0, (shape[1]-1)*spacing[1], (shape[2]-1)*spacing[2], 0])
-scatter(xsrc, zsrc, label=:sources)
-scatter(xrec, zrec, label="OBN")
-legend()
+    kernel_matches = collect(eachmatch(r"forward.*?(\d+\.\d+)\s*s", log_str))
+    judi_kernel_time = sum(parse(Float64, m.captures[1]) for m in kernel_matches; init=0.0)
+    compute_overhead = compute_wall - judi_kernel_time
+    total_time = setup_time + compute_wall
 
+    open(logfile, "a") do io
+        @printf(io, "%d,%.6f,%.6f,%.6f,%.6f,%.6f\n",
+                1, setup_time, compute_wall,
+                judi_kernel_time, compute_overhead, total_time)
+    end
 
-println("Geometria definida com sucesso (Float32).")
+    GC.gc(false)
 
-# --- SIMULAÇÃO ---
-
-f0 = 0.010f0 
-wavelet = ricker_wavelet(record_time, sampling_rate, f0)
-q = judiVector(src_geom, wavelet)
-
-Pr = judiProjection(rec_geom)
-Ps = judiProjection(src_geom)
-Ainv = judiModeling(model)
-
-
-println("Iniciando simulação...")
-d_obs = Pr * Ainv * Ps' * q
-println("Simulação concluída.")
-
-# --- SALVAMENTO ---
-block = JUDI.judiVector_to_SeisBlock(d_obs, q)
-segy_write("dados_simulados.segy", block)
-println("Dados salvos em 'dados_simulados.segy'")
-
-# --- PLOTAGEM (COM CORREÇÃO DE TAMANHO DINÂMICO) ---
-
-data_extent = [xrec[1], xrec[end], 1f-3*record_time, 0]
-
-figure(figsize=(20, 5))
-num_plots = min(5, nsrc)
-plot_indices = round.(Int, range(1, nsrc, length=num_plots))
-
-for (j, i) in enumerate(plot_indices)
-    subplot(1, num_plots, j)
-    
-    # Pega os dados e detecta o tamanho real retornado pelo JUDI
-    shot_data = d_obs.data[i]
-    real_nt = Int(length(shot_data) / length(xrec))
-    
-    # Reshape seguro
-    shot_matrix = reshape(shot_data, real_nt, length(xrec))
-
-    imshow(shot_matrix, vmin=-1, vmax=1, cmap="Greys", extent=data_extent, aspect="auto")
-    xlabel("Receptores (m)")
-    if j == 1; ylabel("Tempo (s)"); end
-    title("Fonte $(i)")
+    total_elapsed = time() - total_start_time
+    println("--------------------------------------------------")
+    @printf("Tempo total de execução: %.2f s\n", total_elapsed)
+    println("Execução identificador: $exec_id")
+    println("--------------------------------------------------")
 end
 
-tight_layout()
-println("Mostrando gráfico...")
-PythonPlot.show()
-println("Script finalizado.")
-
-
-# ... (Mantenha todo o código anterior até a parte de "PLOTTING") ...
-
-println("Preparando visualização do Modelo e Geometria...")
-
-figure(figsize=(10, 8))
-
-# Plotar o Modelo de Velocidade
-
-plot_extent = [0, total_x, total_z, 0]
-
-imshow(vp', cmap="jet", vmin=minimum(vp), vmax=maximum(vp), extent=plot_extent, aspect="auto")
-cb = colorbar()
-cb.set_label("Velocidade (km/s)")
-
-# Plotar a Geometria (Sobreposição)
-# Receptores 
-scatter(xrec, zrec, s=10, c="black", marker="v", label="Receptores", alpha=0.6)
-
-# Fontes (estrelas vermelhas maiores)
-scatter(xsrc, zsrc, s=100, c="red", marker="*", label="Fontes", edgecolors="black")
-
-# Configurações do Gráfico
-title("Modelo de Velocidade e Geometria de Aquisição")
-xlabel("Distância X (m)")
-ylabel("Profundidade Z (m)")
-legend(loc="upper right")
-grid(color="white", linestyle="--", alpha=0.3)
-
-tight_layout()
-println("Mostrando gráfico do modelo...")
-PythonPlot.show()
+main()
