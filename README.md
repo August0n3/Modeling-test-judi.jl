@@ -25,5 +25,5 @@ Scripts de teste e benchmark para modelagem sísmica acústica 3D utilizando **J
 
 ### Scripts de Submissão SLURM
 
-- **`run.sh`**: Script SLURM (configurado para N nós, 1 task por nó, 32 CPUs por task na partição `intel-128`) para executar `test_schedis.jl` via `mpirun`. Carrega módulos do cluster, configura o ambiente Python/Devito (`.CondaPkg`) e UCX/InfiniBand, compila e pré-carrega um wrapper PMPI (`.pmpi_progress.so`) para progresso RMA em `MPI_Win_unlock`, e ajusta `OMP_NUM_THREADS` no Rank 0 ao usar o escalonador `LW`.
+- **`run.sh`**: Script SLURM (configurado para N nós, 1 task por nó, 32 CPUs por task na partição `intel-128`) para executar `test_schedis.jl` via `mpirun`. Carrega módulos do cluster, configura o ambiente Python/Devito (`.CondaPkg`) e UCX/InfiniBand, compila e pré-carrega um wrapper PMPI (`.pmpi_progress.so`) para progresso RMA em `MPI_Win_unlock`, e ajusta `OMP_NUM_THREADS` no Rank 0 ao usar o escalonador `STATIC`, `LW`, `WS` e `CTWS`.
 - **`2run.sh`**: Script SLURM (configurado para N nós, 1 task por nó, 32 CPUs por task na partição `intel-128`) para lançar `test-distributed-nopmap.jl` e `test-distributed-pmap.jl`, carregando os módulos do cluster e configurando threads OpenMP/Julia e o ambiente Python pré-instalado em `.CondaPkg`.
